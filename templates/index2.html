@@ -1,0 +1,667 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Combined Video & Audio Player with Transcript</title>
+  <!-- Bootstrap CSS -->
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+  <!-- Font Awesome for icons -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <style>
+    body {
+      background-color: #f8f9fa;
+    }
+    /* Navbar */
+    .navbar {
+      background-color: #132649;
+    }
+    /* Two-Card Container */
+    .card-container {
+      margin-top: 2rem;
+    }
+    /* Left Card (Media Player & Transcript) */
+    .left-card .card-body {
+      padding: 1rem;
+    }
+    /* Top Header: Title, Search & Download Controls */
+    .transcript-header {
+      margin-bottom: 1rem;
+    }
+    .transcript-header h2 {
+      font-size: 1.75rem;
+      margin: 0;
+    }
+    /* Search Wrapper Styles */
+    .search-wrapper {
+      position: relative;
+      width: 300px;
+    }
+    .search-wrapper input {
+      width: 100%;
+      padding-right: 120px; /* Space for arrows & count */
+    }
+    .search-arrows {
+      position: absolute;
+      right: 5px;
+      top: 50%;
+      transform: translateY(-50%);
+      display: flex;
+      align-items: center;
+    }
+    .search-arrows button {
+      padding: 0.25rem 0.5rem;
+      font-size: 0.85rem;
+      border: none;
+      background: transparent;
+      cursor: pointer;
+    }
+    .search-arrows button:hover {
+      color: #007bff;
+    }
+    .search-count {
+      font-size: 0.9rem;
+      margin: 0 5px;
+    }
+    /* Combined Media Player styling */
+    .combined-player {
+      position: relative;
+      width: 100%;
+      border: 1px solid #ddd;
+      border-radius: 4px;
+      overflow: hidden;
+      background: #000;
+    }
+    .combined-player video {
+      width: 100%;
+      height: 220px;
+      object-fit: cover;
+      display: block;
+    }
+    /* Hide native controls */
+    .combined-player video::-webkit-media-controls,
+    .combined-player audio::-webkit-media-controls {
+      display: none !important;
+    }
+    .combined-player video[controls],
+    .combined-player audio[controls] {
+      display: none !important;
+    }
+    /* Custom control bar overlaid on the video */
+    .player-controls {
+      position: absolute;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      background: rgba(0, 0, 0, 0.4);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      padding: 0.5rem;
+    }
+    .player-controls button {
+      background: transparent;
+      border: none;
+      color: #fff;
+      margin: 0 0.25rem;
+      font-size: 1.2rem;
+      cursor: pointer;
+    }
+    .player-controls button:hover {
+      color: #ccc;
+    }
+    .timeline {
+      flex: 1;
+      margin: 0 0.5rem;
+    }
+    .time-label {
+      font-size: 0.9rem;
+      width: 50px;
+      text-align: center;
+    }
+    .rate-btn {
+      font-size: 0.9rem;
+      margin-left: 0.5rem;
+    }
+    /* Transcript styles */
+    .transcript-line {
+      padding: 0.5rem 0;
+      border-bottom: 1px solid #ddd;
+    }
+    .transcript-line:last-child {
+      border-bottom: none;
+    }
+    .start-time {
+      font-weight: bold;
+      color: #555;
+      margin-right: 0.5rem;
+    }
+    .highlight {
+      background-color: yellow;
+    }
+    .current-match {
+      background-color: orange;
+    }
+    /* Scrollable Transcript Container */
+    #transcriptContainer {
+      max-height: 300px;
+      overflow-y: auto;
+    }
+    /* Right Card (Upload Card) */
+    .right-card .file-drop-zone {
+      padding: 2rem;
+      border: 2px dashed #ccc;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background-color 0.3s;
+      text-align: center;
+      color: #666;
+      margin-bottom: 1rem;
+    }
+    .right-card .file-drop-zone.drag-over {
+      background-color: #e9ecef;
+    }
+    /* Modal Customizations */
+    .modal-header .btn-close {
+      order: -1; /* Moves the close button to the left */
+      margin-right: auto;
+    }
+  </style>
+</head>
+<body>
+  <!-- Navbar -->
+  <nav class="navbar navbar-expand-lg navbar-dark shadow-sm">
+    <div class="container">
+      <a class="navbar-brand d-flex align-items-center" href="#">
+        <img src="{{ url_for('static', filename='logo.png') }}" alt="Company Logo" width="40" height="40" class="me-2">
+        <span>VOX Konnect</span>
+      </a>
+      <div class="d-flex align-items-center">
+        <button class="btn btn-link text-decoration-none me-3">
+          <i class="fa fa-bell"></i>
+        </button>
+        <img src="{{ url_for('static', filename='avatar.png') }}" alt="User Avatar" width="40" height="40" class="rounded-circle">
+      </div>
+    </div>
+  </nav>
+  
+  <!-- Main Content: Two Cards (70% Left, 30% Right) -->
+  <div class="container card-container">
+    <div class="row">
+      <!-- Left Card -->
+      <div class="col-md-8 mb-3">
+        <div class="card left-card">
+          <div class="card-body">
+            <!-- Top Header: VOX TRANSCRIPT with Search & Download -->
+            <div class="transcript-header d-flex justify-content-between align-items-center">
+              <h2>VOX TRANSCRIPT</h2>
+              <div class="d-flex align-items-center">
+                <div class="search-wrapper">
+                  <input type="text" id="searchInput" class="form-control" placeholder="Search transcript">
+                  <div class="search-arrows">
+                    <button id="prevMatch" type="button"><i class="fa fa-arrow-left"></i></button>
+                    <span id="searchCount" class="search-count">0/0</span>
+                    <button id="nextMatch" type="button"><i class="fa fa-arrow-right"></i></button>
+                  </div>
+                </div>
+                <button id="downloadBtn" class="btn btn-primary ms-3">
+                  <i class="fa fa-download"></i> Download
+                </button>
+              </div>
+            </div>
+            
+            <!-- Combined Media Player -->
+            <div class="combined-player mb-3">
+              <video id="bgVideo" muted autoplay loop playsinline>
+                <source src="{{ url_for('static', filename='video_bg.mp4') }}" type="video/mp4">
+                Your browser does not support the video tag.
+              </video>
+              <audio id="audioTrack"></audio>
+              <div class="player-controls">
+                <button id="playPauseBtn">
+                  <i class="fa fa-play"></i>
+                </button>
+                <span class="time-label" id="currentTimeLabel">0:00</span>
+                <input type="range" min="0" max="100" value="0" class="timeline" id="seekBar">
+                <span class="time-label" id="durationLabel">0:00</span>
+                <button id="muteBtn">
+                  <i class="fa fa-volume-up"></i>
+                </button>
+                <button class="rate-btn" id="rateBtn">1x</button>
+              </div>
+            </div>
+            
+            <!-- Transcript Header Row (Below Player) -->
+            <div class="d-flex justify-content-between align-items-center mb-2">
+              <h4 class="mb-0">Transcript:</h4>
+              <!-- Processing time will display here -->
+              <span id="processingTime" class="text-muted"></span>
+            </div>
+            
+            <!-- Transcript Display -->
+            <div id="transcriptContainer"></div>
+          </div>
+        </div>
+      </div>
+      
+      <!-- Right Card: File Upload -->
+      <div class="col-md-4 mb-3">
+        <div class="card right-card h-100">
+          <div class="card-body d-flex flex-column justify-content-between">
+            <div>
+              <h3>Upload your meet voice record</h3>
+              <div class="file-drop-zone" id="fileDropZone">
+                <i class="fas fa-cloud-upload-alt fa-3x"></i>
+                <p class="mt-2">Drag & drop an audio file here or click to select</p>
+                <input type="file" id="audioFile" class="d-none" accept="audio/*" />
+              </div>
+            </div>
+            <button id="uploadBtn" class="btn btn-primary w-100 mt-3">Transcribe</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  
+  <!-- Processing Modal -->
+  <div class="modal fade" id="processingModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+      <div class="modal-content">
+        <div class="modal-header">
+          <!-- Close icon in the top left -->
+          <button type="button" class="btn-close" id="cancelProcessing" aria-label="Close"></button>
+          <h5 class="modal-title">Please wait while we processing your meet record</h5>
+        </div>
+        <div class="modal-body">
+          <p id="modalLoadingMessage"></p>
+          <p id="modalProcessingTime" class="text-muted"></p>
+        </div>
+      </div>
+    </div>
+  </div>
+  
+  <!-- Bootstrap Bundle JS (with Popper) -->
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+  
+  <script>
+    // ===============================
+    // Modal Instance
+    // ===============================
+    const processingModalEl = document.getElementById('processingModal');
+    const processingModal = new bootstrap.Modal(processingModalEl, { backdrop: 'static', keyboard: false });
+    // Cancel button event: stop processing & hide modal
+    document.getElementById('cancelProcessing').addEventListener('click', () => {
+      stopProcessingAnimation();
+      processingModal.hide();
+      // Optionally, you might also clear transcriptContainer and reset file input.
+      document.getElementById('transcriptContainer').innerHTML = '';
+    });
+    
+    // ===============================
+    // Media Player & Transcript Variables
+    // ===============================
+    const fileDropZone = document.getElementById('fileDropZone');
+    const audioFileInput = document.getElementById('audioFile');
+    const uploadBtn = document.getElementById('uploadBtn');
+    
+    // Media elements
+    const bgVideo = document.getElementById('bgVideo');
+    const audioTrack = document.getElementById('audioTrack');
+    
+    // Custom control elements
+    const playPauseBtn = document.getElementById('playPauseBtn');
+    const muteBtn = document.getElementById('muteBtn');
+    const rateBtn = document.getElementById('rateBtn');
+    const seekBar = document.getElementById('seekBar');
+    const currentTimeLabel = document.getElementById('currentTimeLabel');
+    const durationLabel = document.getElementById('durationLabel');
+    
+    // Transcript & Search elements
+    const transcriptContainer = document.getElementById('transcriptContainer');
+    const searchInput = document.getElementById('searchInput');
+    const searchCountLabel = document.getElementById('searchCount');
+    const prevMatchBtn = document.getElementById('prevMatch');
+    const nextMatchBtn = document.getElementById('nextMatch');
+    const downloadBtn = document.getElementById('downloadBtn');
+    const processingTimeEl = document.getElementById('processingTime');
+    const modalLoadingMessageEl = document.getElementById('modalLoadingMessage');
+    const modalProcessingTimeEl = document.getElementById('modalProcessingTime');
+    
+    // Global state for search
+    let searchMatches = [];
+    let currentMatchIndex = 0;
+    
+    // Processing simulation variables
+    const processingMessages = [
+      "Initializing audio processing...",
+      "Analyzing audio waveform...",
+      "Extracting voice features...",
+      "Segmenting speakers...",
+      "Detecting intonation and pauses...",
+      "Synchronizing audio streams...",
+      "Optimizing audio clarity...",
+      "Compiling transcript data...",
+      "Finalizing transcript output...",
+      "Completing processing..."
+    ];
+    let processingInterval = null;
+    let dotInterval = null;
+    let baseProcessingMessage = "";
+    let dotCount = 0;
+    
+    // Timer variables
+    let processingStartTime = null;
+    let processingTimeInterval = null;
+    
+    // Function to start processing animation (updates modal content) and timer counter
+    function startProcessingAnimation() {
+      baseProcessingMessage = processingMessages[Math.floor(Math.random() * processingMessages.length)];
+      modalLoadingMessageEl.textContent = baseProcessingMessage;
+      // Show modal (disable closing via backdrop/keyboard)
+      processingModal.show();
+      
+      processingInterval = setInterval(() => {
+        baseProcessingMessage = processingMessages[Math.floor(Math.random() * processingMessages.length)];
+      }, 1500);
+      
+      dotCount = 0;
+      dotInterval = setInterval(() => {
+        dotCount = (dotCount + 1) % 4;
+        const dots = '.'.repeat(dotCount);
+        modalLoadingMessageEl.textContent = baseProcessingMessage + dots;
+      }, 500);
+      
+      startProcessingTimeCounter();
+    }
+    
+    function stopProcessingAnimation() {
+      clearInterval(processingInterval);
+      processingInterval = null;
+      clearInterval(dotInterval);
+      dotInterval = null;
+      stopProcessingTimeCounter();
+      processingModal.hide();
+    }
+    
+    function startProcessingTimeCounter() {
+      processingStartTime = Date.now();
+      processingTimeInterval = setInterval(() => {
+        const elapsed = Math.floor((Date.now() - processingStartTime) / 1000);
+        processingTimeEl.textContent = `Processing time: ${elapsed}s`;
+        modalProcessingTimeEl.textContent = `Processing time: ${elapsed}s`;
+      }, 500);
+    }
+    
+    function stopProcessingTimeCounter() {
+      clearInterval(processingTimeInterval);
+      processingTimeInterval = null;
+      const elapsed = Math.floor((Date.now() - processingStartTime) / 1000);
+      processingTimeEl.textContent = `Processing time: ${elapsed}s`;
+      modalProcessingTimeEl.textContent = `Processing time: ${elapsed}s`;
+    }
+    
+    // ===============================
+    // File Drop / File Input for Audio
+    // ===============================
+    fileDropZone.addEventListener('click', () => {
+      audioFileInput.click();
+    });
+    fileDropZone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      fileDropZone.classList.add('drag-over');
+    });
+    fileDropZone.addEventListener('dragleave', (e) => {
+      e.preventDefault();
+      fileDropZone.classList.remove('drag-over');
+    });
+    fileDropZone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      fileDropZone.classList.remove('drag-over');
+      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        audioFileInput.files = e.dataTransfer.files;
+        loadAudioFile(e.dataTransfer.files[0]);
+      }
+    });
+    audioFileInput.onchange = () => {
+      if (audioFileInput.files && audioFileInput.files.length > 0) {
+        loadAudioFile(audioFileInput.files[0]);
+      }
+    };
+    
+    function loadAudioFile(file) {
+      const fileURL = URL.createObjectURL(file);
+      audioTrack.src = fileURL;
+      audioTrack.load();
+      isPlaying = false;
+      updatePlayPauseIcon();
+    }
+    
+    // ===============================
+    // Custom Controls: Play/Pause, Mute, Playback Rate, & Seek Bar
+    // ===============================
+    let isPlaying = false;
+    playPauseBtn.addEventListener('click', () => {
+      if (!audioTrack.src) {
+        alert('No audio loaded. Please upload a file first.');
+        return;
+      }
+      if (isPlaying) {
+        audioTrack.pause();
+        bgVideo.pause();
+      } else {
+        audioTrack.play();
+        bgVideo.play();
+      }
+      isPlaying = !isPlaying;
+      updatePlayPauseIcon();
+    });
+    
+    function updatePlayPauseIcon() {
+      playPauseBtn.innerHTML = isPlaying
+        ? '<i class="fa fa-pause"></i>'
+        : '<i class="fa fa-play"></i>';
+    }
+    
+    let isMuted = false;
+    muteBtn.addEventListener('click', () => {
+      isMuted = !isMuted;
+      audioTrack.muted = isMuted;
+      muteBtn.innerHTML = isMuted
+        ? '<i class="fa fa-volume-mute"></i>'
+        : '<i class="fa fa-volume-up"></i>';
+    });
+    
+    let currentRate = 1.0;
+    rateBtn.addEventListener('click', () => {
+      if (currentRate === 1.0) {
+        currentRate = 1.25;
+      } else if (currentRate === 1.25) {
+        currentRate = 1.5;
+      } else if (currentRate === 1.5) {
+        currentRate = 2.0;
+      } else {
+        currentRate = 1.0;
+      }
+      audioTrack.playbackRate = currentRate;
+      bgVideo.playbackRate = currentRate;
+      rateBtn.textContent = currentRate + 'x';
+    });
+    
+    audioTrack.addEventListener('loadedmetadata', () => {
+      seekBar.max = Math.floor(audioTrack.duration);
+      durationLabel.textContent = formatTime(audioTrack.duration);
+    });
+    
+    audioTrack.addEventListener('timeupdate', () => {
+      if (!seekBar.dragging) {
+        seekBar.value = Math.floor(audioTrack.currentTime);
+      }
+      currentTimeLabel.textContent = formatTime(audioTrack.currentTime);
+    });
+    
+    seekBar.addEventListener('input', () => {
+      audioTrack.currentTime = seekBar.value;
+    });
+    
+    function formatTime(sec) {
+      if (!sec) return '0:00';
+      const seconds = parseInt(sec, 10);
+      const h = Math.floor(seconds / 3600);
+      const m = Math.floor((seconds % 3600) / 60);
+      const s = Math.floor((seconds % 3600) % 60);
+      if (h > 0) {
+        return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+      } else {
+        return `${m}:${s.toString().padStart(2, '0')}`;
+      }
+    }
+    
+    // ===============================
+    // Transcript Generation (Called on Successful Transcription)
+    // ===============================
+    uploadBtn.onclick = async () => {
+      if (!audioFileInput.files || audioFileInput.files.length === 0) {
+        alert('Please select an audio file first.');
+        return;
+      }
+      // Start the processing animation and timer via the modal
+      startProcessingAnimation();
+      
+      let formData = new FormData();
+      formData.append('audio_file', audioFileInput.files[0]);
+    
+      try {
+        const response = await fetch('/transcribe', {
+          method: 'POST',
+          body: formData
+        });
+    
+        // Stop processing animation regardless of outcome
+        stopProcessingAnimation();
+    
+        if (!response.ok) {
+          const errorData = await response.json();
+          transcriptContainer.innerHTML = `<p class="text-danger">Error: ${errorData.error || response.statusText}</p>`;
+          return;
+        }
+    
+        const data = await response.json();
+        transcriptContainer.innerHTML = "";
+        data.transcript.forEach(segment => {
+          const lineDiv = document.createElement('div');
+          lineDiv.className = 'transcript-line d-flex align-items-center';
+          
+          const playBtn = document.createElement('button');
+          playBtn.className = 'btn btn-sm btn-outline-primary me-2';
+          playBtn.innerHTML = '<i class="fas fa-play"></i>';
+          playBtn.addEventListener('click', () => {
+            audioTrack.currentTime = segment.start;
+            audioTrack.play();
+            bgVideo.play();
+            isPlaying = true;
+            updatePlayPauseIcon();
+          });
+          
+          const startSpan = document.createElement('span');
+          startSpan.className = 'start-time';
+          startSpan.textContent = `[${formatTime(segment.start)}]`;
+          
+          const textSpan = document.createElement('span');
+          const fullText = `${segment.speaker}: ${segment.text}`;
+          textSpan.textContent = fullText;
+          textSpan.setAttribute('data-original', fullText);
+          
+          lineDiv.appendChild(playBtn);
+          lineDiv.appendChild(startSpan);
+          lineDiv.appendChild(textSpan);
+          transcriptContainer.appendChild(lineDiv);
+        });
+        updateSearchHighlights();
+      } catch (error) {
+        stopProcessingAnimation();
+        transcriptContainer.innerHTML = `<p class="text-danger">Error: ${error.message}</p>`;
+      }
+    };
+    
+    // ===============================
+    // Search Functionality for Transcript
+    // ===============================
+    function updateSearchHighlights() {
+      const query = searchInput.value.trim();
+      const textSpans = transcriptContainer.querySelectorAll('span[data-original]');
+      textSpans.forEach(span => {
+        const original = span.getAttribute('data-original');
+        span.innerHTML = original;
+      });
+      
+      if (query === '') {
+        searchMatches = [];
+        searchCountLabel.textContent = "0/0";
+        return;
+      }
+      
+      const regex = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+      textSpans.forEach(span => {
+        const original = span.getAttribute('data-original');
+        const newHTML = original.replace(regex, match => `<span class="highlight">${match}</span>`);
+        span.innerHTML = newHTML;
+      });
+      
+      searchMatches = transcriptContainer.querySelectorAll('span.highlight');
+      if (searchMatches.length > 0) {
+        currentMatchIndex = 0;
+        updateCurrentMatch();
+      } else {
+        searchCountLabel.textContent = "0/0";
+      }
+    }
+    
+    function updateCurrentMatch() {
+      searchMatches.forEach(match => {
+        match.classList.remove('current-match');
+      });
+      if (searchMatches.length > 0) {
+        const current = searchMatches[currentMatchIndex];
+        current.classList.add('current-match');
+        current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        searchCountLabel.textContent = `${currentMatchIndex + 1}/${searchMatches.length}`;
+      } else {
+        searchCountLabel.textContent = "0/0";
+      }
+    }
+    
+    searchInput.addEventListener('input', updateSearchHighlights);
+    prevMatchBtn.addEventListener('click', () => {
+      if (searchMatches.length > 0) {
+        currentMatchIndex = (currentMatchIndex - 1 + searchMatches.length) % searchMatches.length;
+        updateCurrentMatch();
+      }
+    });
+    nextMatchBtn.addEventListener('click', () => {
+      if (searchMatches.length > 0) {
+        currentMatchIndex = (currentMatchIndex + 1) % searchMatches.length;
+        updateCurrentMatch();
+      }
+    });
+    
+    // ===============================
+    // Download Transcript as TXT
+    // ===============================
+    downloadBtn.addEventListener('click', () => {
+      let allText = "";
+      const textSpans = transcriptContainer.querySelectorAll('span[data-original]');
+      textSpans.forEach(span => {
+        allText += span.getAttribute('data-original') + "\n";
+      });
+      const blob = new Blob([allText], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = "transcript.txt";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    });
+  </script>
+</body>
+</html>
