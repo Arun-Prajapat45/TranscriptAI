@@ -19,6 +19,7 @@ import hashlib
 
 from flask import Flask, request, jsonify, render_template
 from werkzeug.utils import secure_filename
+from functools import wraps
 import librosa
 import numpy as np
 from faster_whisper import WhisperModel
@@ -27,13 +28,14 @@ from sklearn.cluster import AgglomerativeClustering
 from transformers import pipeline
 import json
 import urllib.request
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 from dotenv import load_dotenv
 from groq import Groq
 
 load_dotenv()
 groq_api_key = os.getenv("GROQ_API_KEY")
 groq_client = Groq(api_key=groq_api_key) if groq_api_key else None
+api_key = os.getenv("API_KEY")
 
 app = Flask(__name__)
 
@@ -56,6 +58,45 @@ def update_task(task_id, status=None, progress=None, state=None):
             task["progress"] = progress
         if state is not None:
             task["state"] = state
+
+# ----- API Authentication decorator -----
+def require_api_key(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        token = request.headers.get("X-API-Key")
+        if not token:
+            print("API request rejected: Missing X-API-Key header")
+            return jsonify({"error": "Missing X-API-Key header"}), 401
+        if token != api_key:
+            print(f"API request rejected: Invalid API key provided")
+            return jsonify({"error": "Invalid API Key"}), 401
+        return f(*args, **kwargs)
+    return decorated_function
+
+# ----- URL Extraction helper -----
+def extract_audio_url_from_query(provided_url):
+    """
+    Extract the actual audio file URL from query parameters.
+    Supports: ?fileurl=, ?file=, ?audio=, ?id=
+    """
+    parsed = urlparse(provided_url)
+    query_params = parse_qs(parsed.query)
+    
+    # Check for various parameter names
+    for param_name in ["fileurl", "file", "audio", "id"]:
+        if param_name in query_params:
+            file_path = query_params[param_name][0]
+            # If it's not a full URL, assume it's a relative path and reconstruct
+            if not file_path.startswith("http"):
+                # Reconstruct URL with the file path
+                base_url = f"{parsed.scheme}://{parsed.netloc}"
+                # Remove any leading slashes and reconstruct
+                file_path = file_path.lstrip("/")
+                return f"{base_url}/{file_path}"
+            return file_path
+    
+    # If no query parameter found, return original URL
+    return provided_url
 
 # ----- Helper: overlapping chunks -----
 def make_overlapping_chunks(audio, chunk_ms=30000, overlap_ms=5000):
@@ -312,6 +353,142 @@ def transcribe_function(task_id, wav_path, cleanup_paths, audio_hash=None):
 @app.route("/")
 def index():
     return render_template("index.html")
+
+@app.route("/api/v1/transcribe-url", methods=["POST"])
+@require_api_key
+def api_transcribe_url():
+    """
+    Production API endpoint for transcription via audio URL.
+    
+    Request headers:
+        X-API-Key: Your API key
+    
+    Request body:
+        {
+            "audio_url": "https://cloud.voxkonnect.com/?fileurl=RECORDINGS/MP3/file.mp3"
+        }
+    
+    Response:
+        {
+            "task_id": "abc123",
+            "status": "queued"
+        }
+    """
+    try:
+        data = request.get_json()
+        if not data or "audio_url" not in data:
+            return jsonify({"error": "Missing 'audio_url' in request body"}), 400
+        
+        audio_url = data.get("audio_url", "").strip()
+        if not audio_url:
+            return jsonify({"error": "'audio_url' cannot be empty"}), 400
+        
+        print(f"Incoming API transcription request: {audio_url}")
+        
+        # Extract actual audio URL from query parameters if needed
+        actual_url = extract_audio_url_from_query(audio_url)
+        
+        # Validate URL scheme
+        parsed_url = urlparse(actual_url)
+        if parsed_url.scheme not in ("http", "https"):
+            return jsonify({"error": "Only HTTP/HTTPS URLs are supported"}), 400
+        
+        # Create temp directory
+        temp_dir = "temp_audio"
+        os.makedirs(temp_dir, exist_ok=True)
+        
+        # Generate filename
+        filename = os.path.basename(parsed_url.path)
+        if not filename:
+            filename = f"audio_{uuid.uuid4().hex}.mp3"
+        filename = secure_filename(filename)
+        upload_path = os.path.join(temp_dir, f"{uuid.uuid4().hex}_{filename}")
+        
+        # Download the audio file
+        try:
+            download_remote_file(actual_url, upload_path, timeout=60)
+            print(f"got remote audio successfully")
+        except Exception as e:
+            return jsonify({"error": f"Failed to download audio from URL: {e}"}), 500
+        
+        # Compute SHA-256 hash
+        def compute_sha256(path, chunk_size=8192):
+            h = hashlib.sha256()
+            with open(path, "rb") as fh:
+                while True:
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            return h.hexdigest()
+        
+        try:
+            audio_hash = compute_sha256(upload_path)
+            print(f"Audio hash: {audio_hash}")
+        except Exception as e:
+            app.logger.exception(f"Failed to compute SHA-256 for {upload_path}: {e}")
+            audio_hash = None
+        
+        # Check cache
+        if audio_hash:
+            cache_file = os.path.join(CACHE_DIR, f"{audio_hash}.json")
+            if os.path.exists(cache_file):
+                try:
+                    with open(cache_file, "r", encoding="utf-8") as cf:
+                        cached_data = json.load(cf)
+                    cached_data["cached"] = True
+                    
+                    task_id = str(uuid.uuid4())
+                    with tasks_lock:
+                        tasks[task_id] = {
+                            "thread": None,
+                            "result": cached_data,
+                            "state": "SUCCESS",
+                            "status": "Complete (cached)",
+                            "progress": 100,
+                            "cancelled": False,
+                            "cleanup_paths": [upload_path]
+                        }
+                    
+                    # Cleanup the upload file since we won't process it
+                    try:
+                        if os.path.exists(upload_path):
+                            os.remove(upload_path)
+                    except Exception:
+                        pass
+                    
+                    app.logger.info(f"Cache hit for {audio_hash}, returning cached task {task_id}")
+                    print(f"Task created: {task_id}")
+                    return jsonify({"task_id": task_id, "status": "Complete (cached)", "progress": 100}), 200
+                except Exception as e:
+                    app.logger.exception(f"Failed to load cache file {cache_file}: {e}")
+        
+        # Create new task
+        task_id = str(uuid.uuid4())
+        cleanup_paths = [upload_path]
+        with tasks_lock:
+            tasks[task_id] = {
+                "thread": None,
+                "result": None,
+                "state": "PENDING",
+                "status": "Queued",
+                "progress": 0,
+                "cancelled": False,
+                "cleanup_paths": cleanup_paths
+            }
+        
+        # Start transcription thread
+        thread = threading.Thread(target=transcribe_function, args=(task_id, upload_path, cleanup_paths, audio_hash))
+        with tasks_lock:
+            tasks[task_id]["thread"] = thread
+        thread.start()
+        
+        print(f"Task created: {task_id}")
+        return jsonify({"task_id": task_id, "status": "queued"}), 202
+    
+    except Exception as e:
+        app.logger.exception(f"Unexpected error in /api/v1/transcribe-url: {e}")
+        return jsonify({"error": f"Internal server error: {e}"}), 500
 
 def download_remote_file(url, dest_path, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
