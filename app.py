@@ -39,9 +39,6 @@ api_key = os.getenv("API_KEY")
 
 app = Flask(__name__)
 
-# Cache directory (persistent file-based cache)
-CACHE_DIR = "cache"
-os.makedirs(CACHE_DIR, exist_ok=True)
 
 # In-memory task store
 tasks = {}
@@ -158,7 +155,7 @@ def run_chunk(args):
     chunk, offset = args
     segments, _info = whisper_model.transcribe(
         chunk,
-        language="en",
+        # language="en",
         beam_size=3,
         no_speech_threshold=0.1,
         word_timestamps=False
@@ -169,7 +166,7 @@ def run_chunk(args):
     ]
 
 
-def transcribe_function(task_id, wav_path, cleanup_paths, audio_hash=None):
+def transcribe_function(task_id, wav_path, cleanup_paths):
     
     update_task(task_id, status="Running diarization...", progress=10, state="RUNNING")
     try:
@@ -323,21 +320,7 @@ def transcribe_function(task_id, wav_path, cleanup_paths, audio_hash=None):
             tasks[task_id]["result"] = {"segments": transcript_segments, "summary": summary_text, "sentiment": sentiment}
         update_task(task_id, status="Complete", progress=100, state="SUCCESS")
 
-        # Save successful result to cache if an audio_hash was provided
-        try:
-            if audio_hash:
-                cache_path = os.path.join(CACHE_DIR, f"{audio_hash}.json")
-                payload = {
-                    "cached": True,
-                    "summary": summary_text,
-                    "sentiment": sentiment,
-                    "segments": transcript_segments
-                }
-                with open(cache_path, "w", encoding="utf-8") as cf:
-                    json.dump(payload, cf, ensure_ascii=False)
-                app.logger.info(f"Saved transcription result to cache: {cache_path}")
-        except Exception as e:
-            app.logger.exception(f"Failed to write cache file for {audio_hash}: {e}")
+
 
     except Exception as e:
         update_task(task_id, status=f"Error: {e}", progress=100, state="FAILED")
@@ -411,57 +394,7 @@ def api_transcribe_url():
         except Exception as e:
             return jsonify({"error": f"Failed to download audio from URL: {e}"}), 500
         
-        # Compute SHA-256 hash
-        def compute_sha256(path, chunk_size=8192):
-            h = hashlib.sha256()
-            with open(path, "rb") as fh:
-                while True:
-                    chunk = fh.read(chunk_size)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-            return h.hexdigest()
-        
-        try:
-            audio_hash = compute_sha256(upload_path)
-            print(f"Audio hash: {audio_hash}")
-        except Exception as e:
-            app.logger.exception(f"Failed to compute SHA-256 for {upload_path}: {e}")
-            audio_hash = None
-        
-        # Check cache
-        if audio_hash:
-            cache_file = os.path.join(CACHE_DIR, f"{audio_hash}.json")
-            if os.path.exists(cache_file):
-                try:
-                    with open(cache_file, "r", encoding="utf-8") as cf:
-                        cached_data = json.load(cf)
-                    cached_data["cached"] = True
-                    
-                    task_id = str(uuid.uuid4())
-                    with tasks_lock:
-                        tasks[task_id] = {
-                            "thread": None,
-                            "result": cached_data,
-                            "state": "SUCCESS",
-                            "status": "Complete (cached)",
-                            "progress": 100,
-                            "cancelled": False,
-                            "cleanup_paths": [upload_path]
-                        }
-                    
-                    # Cleanup the upload file since we won't process it
-                    try:
-                        if os.path.exists(upload_path):
-                            os.remove(upload_path)
-                    except Exception:
-                        pass
-                    
-                    app.logger.info(f"Cache hit for {audio_hash}, returning cached task {task_id}")
-                    print(f"Task created: {task_id}")
-                    return jsonify({"task_id": task_id, "status": "Complete (cached)", "progress": 100}), 200
-                except Exception as e:
-                    app.logger.exception(f"Failed to load cache file {cache_file}: {e}")
+
         
         # Create new task
         task_id = str(uuid.uuid4())
@@ -478,7 +411,7 @@ def api_transcribe_url():
             }
         
         # Start transcription thread
-        thread = threading.Thread(target=transcribe_function, args=(task_id, upload_path, cleanup_paths, audio_hash))
+        thread = threading.Thread(target=transcribe_function, args=(task_id, upload_path, cleanup_paths))
         with tasks_lock:
             tasks[task_id]["thread"] = thread
         thread.start()
@@ -501,6 +434,82 @@ def download_remote_file(url, dest_path, timeout=30):
                 if not chunk:
                     break
                 out_file.write(chunk)
+
+@app.route("/api/v1/transcribe-file", methods=["POST"])
+@require_api_key
+def api_transcribe_file():
+    """
+    Production API endpoint for transcription via audio file upload.
+    
+    Request headers:
+        X-API-Key: Your API key
+    
+    Request form data:
+        audio_file: The audio file to transcribe
+    
+    Response:
+        {
+            "task_id": "abc123",
+            "status": "queued"
+        }
+    """
+    try:
+        audio_file = request.files.get("audio_file")
+        if not audio_file or audio_file.filename == "":
+            return jsonify({"error": "No audio_file provided"}), 400
+            
+        print(f"Incoming API file transcription request: {audio_file.filename}")
+        
+        temp_dir = "temp_audio"
+        os.makedirs(temp_dir, exist_ok=True)
+        
+        filename = secure_filename(audio_file.filename)
+        upload_path = os.path.join(temp_dir, f"{uuid.uuid4().hex}_{filename}")
+        audio_file.save(upload_path)
+        
+        task_id = str(uuid.uuid4())
+        cleanup_paths = [upload_path]
+        with tasks_lock:
+            tasks[task_id] = {
+                "thread": None,
+                "result": None,
+                "state": "PENDING",
+                "status": "Queued",
+                "progress": 0,
+                "cancelled": False,
+                "cleanup_paths": cleanup_paths
+            }
+            
+        thread = threading.Thread(target=transcribe_function, args=(task_id, upload_path, cleanup_paths))
+        with tasks_lock:
+            tasks[task_id]["thread"] = thread
+        thread.start()
+        
+        print(f"Task created: {task_id}")
+        return jsonify({"task_id": task_id, "status": "queued"}), 202
+        
+    except Exception as e:
+        app.logger.exception(f"Unexpected error in /api/v1/transcribe-file: {e}")
+        return jsonify({"error": f"Internal server error: {e}"}), 500
+
+@app.route("/api/v1/task-status/<task_id>", methods=["GET"])
+@require_api_key
+def api_task_status(task_id):
+    """
+    Production API endpoint to check the status of a transcription task.
+    """
+    with tasks_lock:
+        t = tasks.get(task_id)
+        if not t:
+            return jsonify({"state": "UNKNOWN", "status": "Task not found"}), 404
+        return jsonify({
+            "task_id": task_id,
+            "state": t["state"],
+            "status": t["status"],
+            "progress": t.get("progress", 0),
+            "result": t["result"]
+        })
+
 
 @app.route("/transcribe", methods=["POST"])
 def transcribe():
@@ -537,56 +546,7 @@ def transcribe():
         upload_path = os.path.join(temp_dir, f"{uuid.uuid4().hex}_{filename}")
         f.save(upload_path)
 
-    # Compute SHA-256 of the uploaded/downloaded audio before any processing
-    def compute_sha256(path, chunk_size=8192):
-        h = hashlib.sha256()
-        with open(path, "rb") as fh:
-            while True:
-                chunk = fh.read(chunk_size)
-                if not chunk:
-                    break
-                h.update(chunk)
-        return h.hexdigest()
 
-    try:
-        audio_hash = compute_sha256(upload_path)
-    except Exception as e:
-        app.logger.exception(f"Failed to compute SHA-256 for {upload_path}: {e}")
-        audio_hash = None
-
-    # Check cache
-    if audio_hash:
-        cache_file = os.path.join(CACHE_DIR, f"{audio_hash}.json")
-        if os.path.exists(cache_file):
-            try:
-                with open(cache_file, "r", encoding="utf-8") as cf:
-                    cached_data = json.load(cf)
-                # Ensure cached flag present
-                cached_data["cached"] = True
-
-                task_id = str(uuid.uuid4())
-                with tasks_lock:
-                    tasks[task_id] = {
-                        "thread": None,
-                        "result": cached_data,
-                        "state": "SUCCESS",
-                        "status": "Complete (cached)",
-                        "progress": 100,
-                        "cancelled": False,
-                        "cleanup_paths": [upload_path]
-                    }
-
-                # Cleanup the upload file since we won't process it
-                try:
-                    if os.path.exists(upload_path):
-                        os.remove(upload_path)
-                except Exception:
-                    pass
-
-                app.logger.info(f"Cache hit for {audio_hash}, returning cached task {task_id}")
-                return jsonify({"task_id": task_id, "status": "Complete (cached)", "progress": 100}), 200
-            except Exception as e:
-                app.logger.exception(f"Failed to load cache file {cache_file}: {e}")
 
     task_id = str(uuid.uuid4())
     cleanup_paths = [upload_path]
@@ -600,7 +560,7 @@ def transcribe():
             "cancelled": False,
             "cleanup_paths": cleanup_paths
         }
-    thread = threading.Thread(target=transcribe_function, args=(task_id, upload_path, cleanup_paths, audio_hash))
+    thread = threading.Thread(target=transcribe_function, args=(task_id, upload_path, cleanup_paths))
     with tasks_lock:
         tasks[task_id]["thread"] = thread
     thread.start()
